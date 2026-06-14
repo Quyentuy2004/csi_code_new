@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import serial
+import numpy as np
+import onnxruntime as ort
+from collections import deque
+import time
+import threading
+import sys
+
+# ==================================================
+# CONFIG
+# ==================================================
+
+SERIAL_PORT = "/dev/ttyACM0"
+BAUDRATE = 921600
+MODEL_PATH = "wiflexformer_opset15_sim.onnx"
+
+WINDOW_SIZE = 351
+STRIDE = 40
+
+VALID_SUBCARRIERS = list(range(6, 32)) + list(range(33, 59))
+REAL_IDX = np.array([sc * 2 for sc in VALID_SUBCARRIERS])
+IMAG_IDX = np.array([sc * 2 - 1 for sc in VALID_SUBCARRIERS])
+
+CLASS_NAMES = {0: "Class_0", 1: "Class_1", 2: "Class_2"}
+
+# ==================================================
+# SHARED MEMORY
+# ==================================================
+
+shared_buffer = deque(maxlen=WINDOW_SIZE)
+shared_stats = {
+    "csi_id": -1, "packet_count": 0, "lost_packets": 0, 
+    "total_tracked": 0, "last_id": -1
+}
+latest_ai_result = {}
+data_lock = threading.Lock()
+
+# ==================================================
+# THREAD 1: TRẠM THU (BINARY + OS BUFFER TỐI ƯU)
+# ==================================================
+
+def serial_worker():
+    try:
+        ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=0.1)
+        try:
+            ser.set_buffer_size(rx_size=1048576) # Ép bộ đệm lên 1MB
+        except: pass
+    except Exception as e:
+        print("[Trạm Thu] Lỗi mở cổng:", e)
+        return
+
+    buffer = b''
+    MAGIC_HEADER = b'\xaa\xbb' # Tìm theo định dạng Binary mới
+    
+    while True:
+        try:
+            # Chặn (block) đợi lấy dữ liệu - Chống lag do OS
+            chunk = ser.read(ser.in_waiting or 1)
+            
+            if chunk:
+                buffer += chunk
+                
+                while True:
+                    start_idx = buffer.find(MAGIC_HEADER)
+                    if start_idx == -1: break 
+                        
+                    if len(buffer) < start_idx + 8: break 
+                        
+                    csi_len = int.from_bytes(buffer[start_idx+6 : start_idx+8], byteorder='little')
+                    total_packet_len = 8 + csi_len
+                    
+                    if len(buffer) < start_idx + total_packet_len: break
+                        
+                    packet = buffer[start_idx : start_idx + total_packet_len]
+                    buffer = buffer[start_idx + total_packet_len :]
+                    
+                    # --- XỬ LÝ GÓI BINARY SIÊU TỐC ---
+                    csi_id = int.from_bytes(packet[2:6], byteorder='little')
+                    raw_data = np.frombuffer(packet[8:], dtype=np.int8)
+                    
+                    if len(raw_data) < 118: continue
+
+                    # Ép Float chống tràn sinh ra lỗi NaN
+                    real_parts = raw_data[REAL_IDX].astype(np.float32)
+                    imag_parts = raw_data[IMAG_IDX].astype(np.float32)
+                    amp = np.sqrt(real_parts**2 + imag_parts**2)
+                    
+                    if len(amp) != 52: continue
+
+                    with data_lock:
+                        shared_stats["packet_count"] += 1
+                        if shared_stats["last_id"] != -1:
+                            diff = csi_id - shared_stats["last_id"]
+                            if diff > 1:
+                                shared_stats["lost_packets"] += (diff - 1)
+                        shared_stats["last_id"] = csi_id
+                        shared_stats["total_tracked"] += 1
+                        shared_stats["csi_id"] = csi_id
+                        shared_buffer.append(amp)
+        except Exception:
+            break
+
+# ==================================================
+# THREAD 2: TRẠM AI (GPU CUDA - SILENT MODE)
+# ==================================================
+
+def create_model_input(buf):
+    x = np.array(buf).T
+    x = np.expand_dims(x, axis=0)
+    x = np.expand_dims(x, axis=0)
+    return x.astype(np.float32)
+
+def ai_worker():
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1 
+    opts.inter_op_num_threads = 1
+    
+    providers = [
+        ('CUDAExecutionProvider', {'device_id': 0, 'arena_extend_strategy': 'kNextPowerOfTwo'}),
+        'CPUExecutionProvider',
+    ]
+    
+    print("\n[HỆ THỐNG] Đang kết nối với GPU CUDA...")
+    session = ort.InferenceSession(MODEL_PATH, sess_options=opts, providers=providers)
+    
+    print("[HỆ THỐNG] Đang làm nóng GPU (Warm-up)... Vui lòng đợi 10-15s")
+    dummy_input = np.zeros((1, 1, 52, WINDOW_SIZE), dtype=np.float32)
+    session.run(None, {"input": dummy_input})
+    
+    print("==================================================")
+    print("[HỆ THỐNG] ĐÃ KHỞI ĐỘNG CHẾ ĐỘ IM LẶNG (SILENT MODE)")
+    print(">>> AI đang chạy trên GPU. Thu thập dữ liệu ngầm...")
+    print(">>> Bấm tổ hợp phím [Ctrl + C] để dừng và xem Báo cáo.")
+    print("==================================================\n")
+    
+    last_inference_packets = 0
+    
+    while True:
+        time.sleep(0.005) 
+        
+        with data_lock:
+            current_packets = shared_stats["packet_count"]
+            buf_len = len(shared_buffer)
+            
+        if buf_len < WINDOW_SIZE: continue
+            
+        if current_packets - last_inference_packets >= STRIDE:
+            with data_lock:
+                local_buffer = list(shared_buffer)
+                
+            last_inference_packets = current_packets
+            
+            t0 = time.time()
+            model_input = create_model_input(local_buffer)
+            outputs = session.run(None, {"input": model_input})
+            logits = outputs[0][0]
+            exp_logits = np.exp(logits - np.max(logits))
+            softmax = exp_logits / np.sum(exp_logits)
+            pred = int(np.argmax(logits))
+            inference_time = (time.time() - t0) * 1000
+            
+            global latest_ai_result
+            latest_ai_result = {
+                "logits": logits, "softmax": softmax,
+                "pred": pred, "inference_time": inference_time
+            }
+
+# ==================================================
+# BÁO CÁO TỔNG KẾT
+# ==================================================
+
+def print_final_summary(start_time):
+    print("\n\n===================================")
+    print("        BÁO CÁO TỔNG KẾT           ")
+    print("===================================")
+    
+    elapsed = time.time() - start_time
+    with data_lock:
+        c_packets = shared_stats["packet_count"]
+        c_lost = shared_stats["lost_packets"]
+        c_tracked = shared_stats["total_tracked"]
+        c_id = shared_stats["csi_id"]
+        local_buffer = list(shared_buffer)
+
+    total_expected = c_tracked + c_lost
+    loss_rate = (c_lost / total_expected * 100) if total_expected > 0 else 0.0
+    csi_rate = (c_packets / elapsed) if elapsed > 0 else 0.0
+    
+    np_buf = np.array(local_buffer) if local_buffer else np.zeros(1)
+    
+    print(f"Thời gian test: {elapsed:.1f} giây")
+    print(f"CSI ID cuối   : {c_id}")
+    print(f"Packets thu đc: {c_packets}")
+    print(f"Stride        : {STRIDE}")
+    print()
+    print(f"Lost Packets  : {c_lost}")
+    print(f"Loss Rate     : {loss_rate:.2f}%")
+    print()
+    print(f"CSI Rate      : {csi_rate:.1f} pkt/s")
+    print()
+    print(f"Mean          : {float(np.mean(np_buf)):.3f}")
+    print(f"Std           : {float(np.std(np_buf)):.3f}")
+    print(f"Min           : {float(np.min(np_buf)):.3f}")
+    print(f"Max           : {float(np.max(np_buf)):.3f}")
+    print()
+    
+    if latest_ai_result:
+        pred = latest_ai_result["pred"]
+        label = CLASS_NAMES.get(pred, str(pred))
+        logits_str = " ".join([f"{val:.2f}" for val in latest_ai_result["logits"]])
+        
+        print(f"Prediction    : {label}")
+        print(f"Class ID      : {pred}")
+        print()
+        print(f"LOGITS        : [{logits_str}]")
+        print()
+        for i, prob in enumerate(latest_ai_result["softmax"]):
+            print(f"Class {i}: {prob * 100:.2f}%")
+        print()
+        print(f"Inference cuối: {latest_ai_result['inference_time']:.2f} ms")
+    else:
+        print("[AI] Chưa kịp chạy Inference nào.")
+    print("===================================\n")
+
+if __name__ == "__main__":
+    t_serial = threading.Thread(target=serial_worker, daemon=True)
+    t_ai = threading.Thread(target=ai_worker, daemon=True)
+    
+    main_start_time = time.time()
+    t_serial.start()
+    t_ai.start()
+    
+    try:
+        while True: time.sleep(1)
+    except KeyboardInterrupt:
+        print_final_summary(main_start_time)
+        sys.exit(0)

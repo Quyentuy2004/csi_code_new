@@ -1,0 +1,13 @@
+# Bỏ qua các file cài đặt và file nhị phân lớn
+*.whl
+*.pth
+*.onnx
+*.mp4
+
+# Bỏ qua các file backup/lưu tạm
+*.save
+*.save.*
+
+# Bỏ qua cache của Python
+__pycache__/
+*.pyc
